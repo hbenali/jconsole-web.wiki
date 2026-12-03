@@ -3,6 +3,7 @@
 JMX can run arbitrary code in the JVM it manages, so **write access is shell access**. The defaults are tight:
 
 - listens on `127.0.0.1` only;
+- serves https itself with `--tls-cert`/`--tls-key` (see below), or behind a TLS proxy;
 - always asks for sign-in (`--auth none` is refused off loopback);
 - read-only (`--allow-write` is opt-in, and per-user roles can limit it further);
 - only the JVMs you list or that run locally (`--allow-connect` is opt-in).
@@ -17,7 +18,23 @@ JMX can run arbitrary code in the JVM it manages, so **write access is shell acc
 | an SSO provider (Keycloak, Entra ID, Okta, ...) | `oidc` |
 | SAML, Kerberos, mTLS or another proxy-side login | `header` behind that proxy, with `--trusted-proxy` |
 
+### Built-in TLS
+
+A reverse proxy is optional: `--tls-cert FILE --tls-key FILE` (env `JCONSOLE_WEB_TLS_CERT` / `JCONSOLE_WEB_TLS_KEY`)
+serve https on the same port, TLS 1.3/1.2 with forward-secret AEAD suites only, no client certificates. The certificate
+file is PEM, server certificate first; the key is unencrypted PKCS#8 (`BEGIN PRIVATE KEY`), RSA, EC or Ed25519. Other key
+forms are refused with the conversion command (`openssl pkcs8 -topk8 -nocrypt -in KEY.pem -out key-pkcs8.pem`). At start
+the key must match the certificate (sign/verify of a random nonce) and the certificate must be valid now; expiry within
+30 days and a key file readable by group or others are warned about. With TLS on, cookies are `Secure` and `__Host-`,
+responses carry `Strict-Transport-Security: max-age=31536000` (no `includeSubDomains`/`preload`: sibling hosts are not
+ours to pin), and a state-changing request needs an `https://` Origin; a `--public-url` must then be `https://` too.
+Client-initiated renegotiation is refused. The files are read once; restart after renewing (the expiry is checked
+only at start). `/healthz` is served over the same TLS port. Built-in TLS does not make a buffering proxy pointless on
+an exposed port: a request (and a TLS handshake) must arrive within 10 s, but a slow client can hold a worker that long.
+
 ### Behind a reverse proxy
+
+Optional (see above), but the place for HTTP/2, ACME automation or sharing a port.
 
 - Terminate TLS at the proxy; give jconsole-web `--public-url https://...` so cookies are `Secure` and OIDC redirects are right.
 - Keep the original `Host` (`proxy_set_header Host $host`) and add it with `--allowed-host`, or list the origin with `--allowed-origin`.
@@ -71,24 +88,72 @@ copies a running recording, so it must come from the page itself: the browser's 
 `same-origin` (or `none`), and a request without that header needs a bearer token (scripts:
 `curl -H "Authorization: Bearer $TOKEN" .../api/vms/ID/jfr/REC/download`). At most two downloads run at a time, one
 takes at most 15 minutes, each call to the JVM's recorder at most a minute (a JVM that stops answering is
-disconnected and reconnected on the next request; at most 32 such calls wait at once, more get a 503), recordings over 4 GiB are refused, and a download that breaks off is a broken transfer,
+disconnected and reconnected on the next request; at most 8 calls run per JVM and 64 in all, stuck ones included, more get a 503), recordings over 4 GiB are refused, and a download that breaks off is a broken transfer,
 never a short file that looks complete. A recording started from the page always has a size limit (1-2048 MiB, default 250) and runs
-at most a day, with the JVM's predefined `default` or `profile` settings only.
+at most a day, with the JVM's predefined `default` or `profile` settings only, and without the environment-variable
+events (`jdk.InitialEnvironmentVariable`): environment variables hold secrets, this server's own `JCONSOLE_WEB_*` ones
+when it records itself. Other events still carry JVM arguments and system properties, so pass secrets through files.
+
+### Diagnostic commands
+
+The Diagnostics tab runs HotSpot diagnostic commands (what `jcmd` runs) through the
+`com.sun.management:type=DiagnosticCommand` MBean. Two tiers:
+
+- **Read-only, for every signed-in user** (viewers too, no `--allow-write` needed): `VM.version`, `VM.uptime`,
+  `VM.flags`, `GC.heap_info`, `Thread.print` (optionally `-l`), `Compiler.codecache`, `VM.metaspace` and
+  `VM.native_memory summary`. They show what the other tabs already show and take no other options (400).
+- **Everything else is a write**: `--allow-write`, an admin, and with an operation list an entry naming the MBean
+  operation, e.g. `--allow-operation 'com.sun.management:type=DiagnosticCommand#gcClassHistogram'`
+  (`GC.class_histogram`). Options are free-form (at most 1000 characters, no control characters). Do not list
+  `DiagnosticCommand#*`: it includes `JVMTI.agent_load` (runs code), `VM.set_flag` (changes the JVM), `GC.heap_dump` and `JFR.dump`
+  (write files on the JVM's host), `VM.info` (prints environment variables, which often hold secrets) and
+  `Compiler.directives_add` (reads files).
+
+Running a read-only command is a POST too, so it gets the same cross-site protection as a write (same origin, JSON
+only). Each run is audited (`event=dcmd` for the read-only ones, `event=write` for the others, `write-denied` for
+refusals) with the command, its MBean operation and the number of options, never their values; a command offered
+under another command's operation name (HotSpot always names one after the other) is not shown or run. At most four commands run at once on the
+whole server (429 beyond), each call is bounded like the Flight Recorder ones (a JVM that stops answering is
+disconnected), and the output is cut at 2 MiB.
 
 ### Token links
 
 The printed link is `http://host:port/#token=...`. The token is in the URL fragment, which is never sent to the server or a proxy, and the page removes it from the address bar before it signs in. `/?token=...` is not accepted.
 
+### Prometheus metrics
+
+`/metrics` is off unless `--metrics-token-file` or `JCONSOLE_WEB_METRICS_TOKEN` is set (there is no option carrying the
+token itself: the command line is visible to every local user). While off, the path answers like any unknown one.
+When on:
+
+- only `Authorization: Bearer <metrics token>` opens it, compared in constant time, whatever `--auth` is. A session
+  cookie, Basic credentials or the UI token are refused, so a page open in a signed-in browser can neither read it nor
+  be used against it, and the metrics token opens nothing else. The two tokens must differ (checked at start);
+- a wrong token is audited (`event=login-failed mode=metrics`) and counts against the client address (10 a minute,
+  then 429), apart from sign-ins: a scraper with a stale token does not lock UI sign-ins from its host, nor the other
+  way round. Clients sharing an address (behind a NAT, or a proxy not listed in `--trusted-proxy`) can still lock the
+  scraper out with wrong tokens. A missing token is a plain 401 and is not counted. Successful scrapes are
+  not logged;
+- the Host check applies as for every page: on a loopback bind or with `--allowed-host`, Prometheus must use a listed
+  host name in its target;
+- it covers this JVM and the `--target` JVMs only, never browser-added or local attach JVMs; names and values of pools
+  and collectors come from those JVMs and are capped (64 each, 128 characters, escaped) along with the whole output
+  (10,000 series, 4 MiB); a JVM gets 8 s per scrape, and one that hangs is disconnected, shown as `jvm_up 0` and not
+  called again while its call is stuck. Scrapes use calls of their own, apart from the page's, so neither can crowd
+  out the other. Results are cached for 5 s and only one collection runs at a time.
+
+Metrics reveal heap sizes, thread counts and target names; treat the token like any other monitoring credential.
+
 ## Docker and Kubernetes secrets
 
 Prefer files over environment variables for secrets: `JCONSOLE_WEB_TOKEN_FILE`, `JCONSOLE_WEB_JMX_PASSWORD_FILE`,
-`JCONSOLE_WEB_OIDC_CLIENT_SECRET_FILE` (mount the secret at `/run/secrets/...`, or a Kubernetes secret volume). The value
+`JCONSOLE_WEB_OIDC_CLIENT_SECRET_FILE`, `JCONSOLE_WEB_METRICS_TOKEN_FILE` (mount the secret at `/run/secrets/...`, or a Kubernetes secret volume). The value
 then appears in neither `docker inspect`, `/proc/*/environ` nor the process list. Every other option is a
 `JCONSOLE_WEB_*` variable too, so a container needs no command line.
 
 ## Audit log
 
-Standard error carries one line per sign-in, failed sign-in, write and refused write
+Standard error carries one line per sign-in, failed sign-in (including a wrong `/metrics` token), write and refused write
 (`... audit event=write user=alice ip=203.0.113.7 vm=app action=invoke mbean=... operation=gc`). Ship it with your
 container logs. Written values are never logged.
 
